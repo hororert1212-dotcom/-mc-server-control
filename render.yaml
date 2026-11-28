@@ -1,15 +1,19 @@
 services:
   - type: web
-    name: mc-server-control
+    name: mc-server-control-v4
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    healthCheckPath: /
+    healthCheckPath: /healthz
     envVars:
       - key: BOT_TOKEN
         sync: false
-      - key: OWNER_ID
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_TELEGRAM_ID
         sync: false
       - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: RENDER_EXTERNAL_URL
         sync: false
