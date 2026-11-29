@@ -547,13 +547,20 @@ async def agent_metrics(req):
     return web.json_response({"ok":True})
 
 async def health(req): return web.json_response({"status":"ok","service":"mc-server-control-v6"})
-async def timing(req,handler):
-    start=time.perf_counter()
-    try: return await handler(req)
+@web.middleware
+async def timing(request, handler):
+    start = time.perf_counter()
+    try:
+        return await handler(request)
     finally:
-        if req.path.startswith("/telegram/") and pool:
-            try: await pool.execute("INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",(time.perf_counter()-start)*1000)
-            except Exception: log.exception("performance sample failed")
+        if request.path.startswith("/telegram/") and pool:
+            try:
+                await pool.execute(
+                    "INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",
+                    (time.perf_counter() - start) * 1000
+                )
+            except Exception:
+                log.exception("performance sample failed")
 
 async def startup(app):
     global pool
