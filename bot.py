@@ -1,711 +1,348 @@
-import asyncio
-import hashlib
-import hmac
-import json
-import logging
-import os
-import secrets
-import time
+import asyncio, hashlib, json, logging, os, secrets, time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery,
-)
+from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-log = logging.getLogger("mcsc")
+logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
+log=logging.getLogger("mcsc-v5")
+BOT_TOKEN=os.environ["BOT_TOKEN"]
+DATABASE_URL=os.environ["DATABASE_URL"]
+PUBLIC_URL=os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+WEBHOOK_SECRET=os.environ["WEBHOOK_SECRET"]
+ADMIN_ID=int(os.environ["ADMIN_TELEGRAM_ID"])
+PORT=int(os.getenv("PORT","10000"))
+WEBHOOK_PATH=f"/telegram/{WEBHOOK_SECRET}"
+pool: Optional[asyncpg.Pool]=None
+bot=Bot(BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp=Dispatcher()
+lookup_wait=set()
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
-PUBLIC_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
-WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
-ADMIN_TELEGRAM_ID = int(os.environ["ADMIN_TELEGRAM_ID"])
-PORT = int(os.getenv("PORT", "10000"))
-WEBHOOK_PATH = f"/telegram/{WEBHOOK_SECRET}"
-WEBHOOK_URL = PUBLIC_URL + WEBHOOK_PATH
-
-FREE_REFRESH_SECONDS = 60
-PRO_REFRESH_SECONDS = 5
-PRO_MONTH_SECONDS = 2_592_000
-
-bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()
-pool: Optional[asyncpg.Pool] = None
-pending_server_names = {}
-pending_grants = {}
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-  telegram_id BIGINT PRIMARY KEY,
-  username TEXT,
-  first_name TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS servers (
-  id BIGSERIAL PRIMARY KEY,
-  owner_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  agent_token_hash TEXT NOT NULL UNIQUE,
-  agent_last_seen TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  is_active BOOLEAN NOT NULL DEFAULT TRUE
-);
-CREATE TABLE IF NOT EXISTS server_members (
-  server_id BIGINT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK (role IN ('owner','admin','operator','viewer')),
-  added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY(server_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS invitations (
-  id BIGSERIAL PRIMARY KEY,
-  server_id BIGINT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  role TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('admin','operator','viewer')),
-  expires_at TIMESTAMPTZ NOT NULL,
-  used_by BIGINT,
-  created_by BIGINT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS subscriptions (
-  id BIGSERIAL PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
-  plan TEXT NOT NULL CHECK (plan IN ('free','pro')),
-  source TEXT NOT NULL DEFAULT 'system',
-  starts_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  expires_at TIMESTAMPTZ,
-  active BOOLEAN NOT NULL DEFAULT TRUE,
-  granted_by BIGINT,
-  note TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS subscriptions_user_active_idx ON subscriptions(user_id, active, expires_at);
-CREATE TABLE IF NOT EXISTS payments (
-  id BIGSERIAL PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
-  telegram_charge_id TEXT UNIQUE NOT NULL,
-  provider_charge_id TEXT,
-  plan_code TEXT NOT NULL,
-  stars INTEGER NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS alert_settings (
-  server_id BIGINT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
-  cpu_warning INTEGER NOT NULL DEFAULT 80,
-  cpu_critical INTEGER NOT NULL DEFAULT 90,
-  ram_warning INTEGER NOT NULL DEFAULT 80,
-  ram_critical INTEGER NOT NULL DEFAULT 90,
-  disk_warning INTEGER NOT NULL DEFAULT 85,
-  enabled BOOLEAN NOT NULL DEFAULT TRUE
-);
-CREATE TABLE IF NOT EXISTS latest_metrics (
-  server_id BIGINT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
-  cpu REAL, ram REAL, disk REAL, players INTEGER,
-  online BOOLEAN NOT NULL DEFAULT FALSE,
-  tps REAL,
-  sampled_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS alert_state (
-  server_id BIGINT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  metric TEXT NOT NULL,
-  severity TEXT NOT NULL,
-  last_sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY(server_id, metric)
-);
-CREATE TABLE IF NOT EXISTS events (
-  id BIGSERIAL PRIMARY KEY,
-  user_id BIGINT,
-  server_id BIGINT,
-  event_type TEXT NOT NULL,
-  details JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS performance_samples (
-  id BIGSERIAL PRIMARY KEY,
-  update_type TEXT NOT NULL,
-  duration_ms REAL NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS command_queue (
-  id BIGSERIAL PRIMARY KEY,
-  server_id BIGINT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  command TEXT NOT NULL,
-  requested_by BIGINT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  result TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  completed_at TIMESTAMPTZ
-);
+SCHEMA="""
+CREATE TABLE IF NOT EXISTS users(telegram_id BIGINT PRIMARY KEY,username TEXT,first_name TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS servers(id BIGSERIAL PRIMARY KEY,owner_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,name TEXT NOT NULL,agent_token_hash TEXT NOT NULL UNIQUE,agent_last_seen TIMESTAMPTZ,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),is_active BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS server_members(server_id BIGINT REFERENCES servers(id) ON DELETE CASCADE,user_id BIGINT REFERENCES users(telegram_id) ON DELETE CASCADE,role TEXT NOT NULL CHECK(role IN('owner','admin','operator','viewer')),added_at TIMESTAMPTZ DEFAULT now(),PRIMARY KEY(server_id,user_id));
+CREATE TABLE IF NOT EXISTS subscriptions(id BIGSERIAL PRIMARY KEY,user_id BIGINT REFERENCES users(telegram_id) ON DELETE CASCADE,plan TEXT NOT NULL CHECK(plan IN('free','pro')),source TEXT DEFAULT 'system',starts_at TIMESTAMPTZ DEFAULT now(),expires_at TIMESTAMPTZ,active BOOLEAN DEFAULT TRUE,granted_by BIGINT,note TEXT,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS subscriptions_user_idx ON subscriptions(user_id,active,expires_at);
+CREATE TABLE IF NOT EXISTS notification_settings(user_id BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,enabled BOOLEAN DEFAULT TRUE,subscription_alerts BOOLEAN DEFAULT TRUE,server_alerts BOOLEAN DEFAULT TRUE,resource_alerts BOOLEAN DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS alert_settings(server_id BIGINT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,cpu_warning INT DEFAULT 80,cpu_critical INT DEFAULT 90,ram_warning INT DEFAULT 80,ram_critical INT DEFAULT 90,disk_warning INT DEFAULT 85,enabled BOOLEAN DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS latest_metrics(server_id BIGINT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,cpu REAL,ram REAL,disk REAL,players INT,online BOOLEAN DEFAULT FALSE,tps REAL,sampled_at TIMESTAMPTZ DEFAULT now(),java_pid BIGINT);
+ALTER TABLE latest_metrics ADD COLUMN IF NOT EXISTS java_pid BIGINT;
+CREATE TABLE IF NOT EXISTS alert_state(server_id BIGINT REFERENCES servers(id) ON DELETE CASCADE,metric TEXT,severity TEXT,last_sent_at TIMESTAMPTZ DEFAULT now(),PRIMARY KEY(server_id,metric));
+CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,user_id BIGINT,server_id BIGINT,event_type TEXT,details JSONB DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS audit_log(id BIGSERIAL PRIMARY KEY,actor_id BIGINT,target_user_id BIGINT,server_id BIGINT,action TEXT,details JSONB DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS support_requests(id BIGSERIAL PRIMARY KEY,server_id BIGINT REFERENCES servers(id) ON DELETE CASCADE,owner_id BIGINT,status TEXT DEFAULT 'pending',requested_at TIMESTAMPTZ DEFAULT now(),approved_at TIMESTAMPTZ,expires_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
+CREATE TABLE IF NOT EXISTS performance_samples(id BIGSERIAL PRIMARY KEY,update_type TEXT,duration_ms REAL,created_at TIMESTAMPTZ DEFAULT now());
 """
 
-def digest(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
-
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_TELEGRAM_ID
-
+def digest(x): return hashlib.sha256(x.encode()).hexdigest()
+def is_admin(uid): return uid==ADMIN_ID
 async def db():
-    if pool is None:
-        raise RuntimeError("Database is not ready")
+    if pool is None: raise RuntimeError("Database is not ready")
     return pool
 
-async def ensure_user(user):
-    p = await db()
-    await p.execute(
-        """INSERT INTO users(telegram_id, username, first_name)
-           VALUES($1,$2,$3)
-           ON CONFLICT(telegram_id) DO UPDATE SET
-             username=EXCLUDED.username, first_name=EXCLUDED.first_name,
-             last_seen_at=now()""",
-        user.id, user.username, user.first_name
-    )
-    await p.execute(
-        """INSERT INTO subscriptions(user_id, plan, source)
-           SELECT $1,'free','default'
-           WHERE NOT EXISTS (
-             SELECT 1 FROM subscriptions
-             WHERE user_id=$1 AND active=TRUE
-               AND (expires_at IS NULL OR expires_at>now())
-           )""", user.id
-    )
+async def ensure_user(u):
+    p=await db()
+    await p.execute("""INSERT INTO users(telegram_id,username,first_name) VALUES($1,$2,$3)
+    ON CONFLICT(telegram_id) DO UPDATE SET username=EXCLUDED.username,first_name=EXCLUDED.first_name,last_seen_at=now()""",u.id,u.username,u.first_name)
+    await p.execute("INSERT INTO notification_settings(user_id) VALUES($1) ON CONFLICT DO NOTHING",u.id)
+    await p.execute("""INSERT INTO subscriptions(user_id,plan,source) SELECT $1,'free','default'
+    WHERE NOT EXISTS(SELECT 1 FROM subscriptions WHERE user_id=$1 AND active AND (expires_at IS NULL OR expires_at>now()))""",u.id)
 
-async def current_plan(user_id: int) -> str:
-    p = await db()
-    row = await p.fetchrow(
-        """SELECT plan FROM subscriptions
-           WHERE user_id=$1 AND active=TRUE
-             AND (expires_at IS NULL OR expires_at > now())
-           ORDER BY CASE WHEN plan='pro' THEN 0 ELSE 1 END, starts_at DESC
-           LIMIT 1""", user_id
-    )
-    return row["plan"] if row else "free"
+async def current_plan(uid):
+    p=await db()
+    r=await p.fetchrow("""SELECT plan FROM subscriptions WHERE user_id=$1 AND active AND (expires_at IS NULL OR expires_at>now())
+    ORDER BY (plan='pro') DESC,starts_at DESC LIMIT 1""",uid)
+    return r["plan"] if r else "free"
 
-async def record_event(user_id, event_type, server_id=None, details=None):
-    p = await db()
-    await p.execute(
-        "INSERT INTO events(user_id,server_id,event_type,details) VALUES($1,$2,$3,$4::jsonb)",
-        user_id, server_id, event_type, json.dumps(details or {})
-    )
+async def audit(actor,action,target=None,sid=None,details=None):
+    p=await db()
+    await p.execute("INSERT INTO audit_log(actor_id,target_user_id,server_id,action,details) VALUES($1,$2,$3,$4,$5::jsonb)",actor,target,sid,action,json.dumps(details or {}))
 
-def main_menu(user_id: int):
-    rows = [
-        [KeyboardButton(text="📊 Мониторинг"), KeyboardButton(text="🖥 Мои серверы")],
-        [KeyboardButton(text="⌨️ Консоль"), KeyboardButton(text="👥 Игроки")],
-        [KeyboardButton(text="🔔 Уведомления"), KeyboardButton(text="📜 Журнал")],
-        [KeyboardButton(text="💎 Тарифы")],
-    ]
-    if is_admin(user_id):
-        rows.append([KeyboardButton(text="🛠 Админ-панель")])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+async def notify(uid,text,kind="server"):
+    p=await db()
+    cfg=await p.fetchrow("SELECT * FROM notification_settings WHERE user_id=$1",uid)
+    if cfg and (not cfg["enabled"] or (kind=="subscription" and not cfg["subscription_alerts"]) or (kind=="resource" and not cfg["resource_alerts"]) or (kind=="server" and not cfg["server_alerts"])):
+        return
+    try: await bot.send_message(uid,text)
+    except Exception as e:
+        log.warning("Notification failed for %s: %s",uid,type(e).__name__)
+        await audit(None,"notification_failed",target=uid,details={"error":type(e).__name__})
 
-def admin_keyboard():
+def main_menu(uid):
+    rows=[[KeyboardButton(text="👤 Профиль"),KeyboardButton(text="📊 Мониторинг")],
+    [KeyboardButton(text="🖥 Мои серверы"),KeyboardButton(text="🔔 Уведомления")],
+    [KeyboardButton(text="📜 Журнал"),KeyboardButton(text="💎 Тарифы")]]
+    if is_admin(uid): rows.append([KeyboardButton(text="🛠 Админ-панель")])
+    return ReplyKeyboardMarkup(keyboard=rows,resize_keyboard=True)
+
+def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📈 Общая статистика", callback_data="adm:stats")],
-        [InlineKeyboardButton(text="⚡ Производительность", callback_data="adm:perf")],
-        [InlineKeyboardButton(text="🎟 Выдать подписку", callback_data="adm:grant_help")],
-        [InlineKeyboardButton(text="⛔ Отозвать Pro", callback_data="adm:revoke_help")],
-    ])
+    [InlineKeyboardButton(text="📈 Статистика",callback_data="adm:stats"),InlineKeyboardButton(text="🩺 Диагностика",callback_data="adm:diag")],
+    [InlineKeyboardButton(text="🔎 Найти пользователя",callback_data="adm:lookup"),InlineKeyboardButton(text="🖥 Все серверы",callback_data="adm:servers")],
+    [InlineKeyboardButton(text="🎟 Выдать Pro",callback_data="adm:grant"),InlineKeyboardButton(text="⛔ Отозвать Pro",callback_data="adm:revoke")]])
 
-async def user_servers(user_id: int):
-    p = await db()
-    return await p.fetch(
-        """SELECT s.id,s.name,s.agent_last_seen,s.owner_id,m.role
-           FROM servers s JOIN server_members m ON m.server_id=s.id
-           WHERE m.user_id=$1 AND s.is_active=TRUE ORDER BY s.id""", user_id
-    )
+async def user_servers(uid):
+    p=await db()
+    return await p.fetch("""SELECT s.*,m.role FROM servers s JOIN server_members m ON m.server_id=s.id
+    WHERE m.user_id=$1 AND s.is_active ORDER BY s.id""",uid)
+
+async def profile(uid):
+    p=await db()
+    u=await p.fetchrow("SELECT * FROM users WHERE telegram_id=$1",uid)
+    if not u: return "Пользователь не найден."
+    sub=await p.fetchrow("""SELECT * FROM subscriptions WHERE user_id=$1 AND active AND (expires_at IS NULL OR expires_at>now())
+    ORDER BY (plan='pro') DESC,starts_at DESC LIMIT 1""",uid)
+    lines=["<b>👤 Профиль</b>",f"ID: <code>{uid}</code>",f"Имя: {u['first_name'] or '—'}",f"Username: @{u['username']}" if u["username"] else "Username: —",
+    f"Регистрация: {u['created_at'].strftime('%d.%m.%Y %H:%M UTC')}",f"Последняя активность: {u['last_seen_at'].strftime('%d.%m.%Y %H:%M UTC')}"]
+    if sub:
+        lines += [f"Тариф: <b>{sub['plan'].upper()}</b>",f"Начало: {sub['starts_at'].strftime('%d.%m.%Y %H:%M UTC')}",
+        f"Окончание: {sub['expires_at'].strftime('%d.%m.%Y %H:%M UTC') if sub['expires_at'] else 'без срока'}"]
+        if sub["note"]: lines.append(f"Примечание: {sub['note']}")
+    else: lines.append("Тариф: FREE")
+    ss=await user_servers(uid); lines.append(f"Серверов: {len(ss)}")
+    for s in ss:
+        m=await p.fetchrow("SELECT * FROM latest_metrics WHERE server_id=$1",s["id"])
+        if not m: lines.append(f"• {s['name']} — агент не передавал данные"); continue
+        fresh=m["sampled_at"]>datetime.now(timezone.utc)-timedelta(seconds=180)
+        st=("🟢 онлайн" if m["online"] else "🔴 оффлайн") if fresh else "🟠 агент не отвечает"
+        lines.append(f"• <b>{s['name']}</b> (#{s['id']}, {s['role']}): {st}; CPU {m['cpu']}%, RAM {m['ram']}%, диск {m['disk']}%")
+    return "\n".join(lines)
 
 @dp.message(CommandStart())
-async def start(message: Message):
-    await ensure_user(message.from_user)
-    await record_event(message.from_user.id, "start")
-    # Telegram deep-link invitations use /start join_CODE.
-    payload = message.text.partition(" ")[2].strip() if message.text else ""
-    if payload.startswith("join_"):
-        raw_code = payload[5:]
-        p = await db()
-        inv = await p.fetchrow(
-            "SELECT * FROM invitations WHERE token_hash=$1 AND used_by IS NULL AND expires_at>now()",
-            digest(raw_code)
-        )
-        if inv:
-            async with p.acquire() as conn:
-                async with conn.transaction():
-                    await conn.execute(
-                        """INSERT INTO server_members(server_id,user_id,role) VALUES($1,$2,$3)
-                           ON CONFLICT(server_id,user_id) DO NOTHING""",
-                        inv["server_id"], message.from_user.id, inv["role"]
-                    )
-                    await conn.execute("UPDATE invitations SET used_by=$1 WHERE id=$2", message.from_user.id, inv["id"])
-            await record_event(message.from_user.id, "invitation_accepted", inv["server_id"])
-            await message.answer("Приглашение принято! Сервер добавлен с ролью viewer.", reply_markup=main_menu(message.from_user.id))
-            return
-        await message.answer("Ссылка-приглашение недействительна или истекла.")
-    await message.answer(
-        "Привет! Это <b>MC Server Control v4</b>.\n"
-        "Здесь можно подключать Minecraft-серверы, следить за состоянием и управлять доступом.",
-        reply_markup=main_menu(message.from_user.id)
-    )
+async def start(m:Message):
+    await ensure_user(m.from_user)
+    await m.answer("Привет! Это <b>MC Server Control v5</b>.",reply_markup=main_menu(m.from_user.id))
 
-@dp.message(Command("help"))
-async def help_cmd(message: Message):
-    await message.answer(
-        "<b>Команды</b>\n"
-        "/start — главное меню\n"
-        "/addserver Название — добавить сервер\n"
-        "/invite ID_СЕРВЕРА — создать приглашение (владелец/админ)\n"
-        "/join КОД — принять приглашение\n"
-        "/grant ID ДНИ — выдать Pro (только администратор)\n"
-        "/revoke ID — отозвать Pro (только администратор)\n"
-        "/admin — админ-панель"
-    )
+@dp.message(Command("profile"))
+async def profile_cmd(m:Message):
+    await ensure_user(m.from_user); await m.answer(await profile(m.from_user.id))
 
 @dp.message(Command("addserver"))
-async def add_server(message: Message):
-    await ensure_user(message.from_user)
-    name = message.text.partition(" ")[2].strip()
-    if not name:
-        pending_server_names[message.from_user.id] = True
-        await message.answer("Напиши название сервера следующим сообщением.")
-        return
-    await create_server(message, name)
-
-async def create_server(message: Message, name: str):
-    if len(name) > 48:
-        await message.answer("Название слишком длинное. Максимум 48 символов.")
-        return
-    p = await db()
-    plan = await current_plan(message.from_user.id)
-    count = await p.fetchval("SELECT count(*) FROM servers WHERE owner_id=$1 AND is_active=TRUE", message.from_user.id)
-    limit = 5 if plan == "pro" else 1
-    if count >= limit:
-        await message.answer(f"Лимит тарифа {plan.upper()}: {limit} сервер(а).")
-        return
-    raw_token = secrets.token_urlsafe(32)
-    async with p.acquire() as conn:
-        async with conn.transaction():
-            sid = await conn.fetchval(
-                "INSERT INTO servers(owner_id,name,agent_token_hash) VALUES($1,$2,$3) RETURNING id",
-                message.from_user.id, name, digest(raw_token)
-            )
-            await conn.execute(
-                "INSERT INTO server_members(server_id,user_id,role) VALUES($1,$2,'owner')",
-                sid, message.from_user.id
-            )
-            await conn.execute("INSERT INTO alert_settings(server_id) VALUES($1)", sid)
-    await record_event(message.from_user.id, "server_added", sid, {"name": name})
-    await message.answer(
-        f"✅ Сервер <b>{name}</b> создан. ID: <code>{sid}</code>\n\n"
-        "Ключ подключения агента показывается только один раз:\n"
-        f"<code>{raw_token}</code>\n\n"
-        "Не отправляй его посторонним. Следующий этап — установить Windows Agent на ПК с сервером."
-    )
-
-@dp.message(F.text)
-async def text_router(message: Message):
-    uid = message.from_user.id
-    if uid in pending_server_names:
-        pending_server_names.pop(uid, None)
-        await create_server(message, message.text.strip())
-        return
-    text_value = message.text.strip()
-    if text_value == "📊 Мониторинг":
-        servers = await user_servers(uid)
-        if not servers:
-            await message.answer("Пока нет подключённых серверов. Добавь сервер командой /addserver Название.")
-            return
-        p = await db()
-        lines = ["<b>Мониторинг</b>"]
-        for s in servers:
-            m = await p.fetchrow("SELECT * FROM latest_metrics WHERE server_id=$1", s["id"])
-            if m:
-                status = "🟢 Онлайн" if m["online"] else "🔴 Оффлайн"
-                lines.append(
-                    f"\n<b>{s['name']}</b> — {status}\n"
-                    f"CPU: {m['cpu'] if m['cpu'] is not None else '—'}% | "
-                    f"RAM: {m['ram'] if m['ram'] is not None else '—'}% | "
-                    f"Диск: {m['disk'] if m['disk'] is not None else '—'}%"
-                )
-            else:
-                lines.append(f"\n<b>{s['name']}</b> — агент ещё не передавал данные.")
-        await message.answer("\n".join(lines))
-    elif text_value == "🖥 Мои серверы":
-        servers = await user_servers(uid)
-        if not servers:
-            await message.answer("Серверов пока нет. Добавить: /addserver Название")
-        else:
-            lines = ["<b>Мои серверы</b>"]
-            for s in servers:
-                seen = s["agent_last_seen"].strftime("%d.%m %H:%M UTC") if s["agent_last_seen"] else "агент не подключён"
-                lines.append(f"• <b>{s['name']}</b> — ID <code>{s['id']}</code>, роль: {s['role']}, {seen}")
-            lines.append("\nДобавить сервер: /addserver Название\nПригласить участника: /invite ID_СЕРВЕРА")
-            await message.answer("\n".join(lines))
-    elif text_value == "⌨️ Консоль":
-        await message.answer("Консоль появится после подключения Windows Agent. Выполнение команд будет доступно только Pro и участникам с ролью operator/admin/owner.")
-    elif text_value == "👥 Игроки":
-        await message.answer("Список игроков появится после подключения Windows Agent.")
-    elif text_value == "🔔 Уведомления":
-        await message.answer("Автоуведомления: CPU 80% / 90%, RAM 80% / 90%, диск 85%, сервер offline/online. Настройки порогов будут добавлены в следующем этапе агента.")
-    elif text_value == "📜 Журнал":
-        p = await db()
-        rows = await p.fetch(
-            "SELECT event_type,created_at FROM events WHERE user_id=$1 ORDER BY id DESC LIMIT 10", uid
-        )
-        if not rows:
-            await message.answer("Журнал пока пуст.")
-        else:
-            await message.answer("<b>Последние события</b>\n" + "\n".join(
-                f"• {r['created_at'].strftime('%d.%m %H:%M')} — {r['event_type']}" for r in rows
-            ))
-    elif text_value == "💎 Тарифы":
-        plan = await current_plan(uid)
-        await message.answer(
-            f"Текущий тариф: <b>{plan.upper()}</b>\n\n"
-            "<b>Free — 0 ⭐</b>\n"
-            "• 1 сервер\n• Обновление метрик раз в 60 секунд\n• Мониторинг CPU/RAM/диска\n"
-            "• Игроки и просмотр консоли\n• Базовые уведомления\n• История событий 24 часа\n\n"
-            "<b>Pro — 49 ⭐ / 7 дней</b> (разовая покупка)\n"
-            "<b>Pro — 199 ⭐ / 30 дней</b> (подписка с автопродлением, если доступна в Telegram)\n"
-            "• До 5 серверов\n• Обновление метрик раз в 5 секунд при доступном агенте\n"
-            "• Выполнение команд в консоли\n• Настраиваемые уведомления\n• История 30 дней\n• До 10 участников\n\n"
-            "Покупки Stars будут включены после отдельного теста платежей. Администратор может выдать Pro вручную."
-        )
-    elif text_value == "🛠 Админ-панель":
-        if not is_admin(uid):
-            await message.answer("Доступ запрещён.")
-            return
-        await message.answer("Панель администратора:", reply_markup=admin_keyboard())
-
-@dp.message(Command("invite"))
-async def invite(message: Message):
-    await ensure_user(message.from_user)
-    parts = message.text.split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /invite ID_СЕРВЕРА")
-        return
-    sid = int(parts[1])
-    p = await db()
-    role = await p.fetchval("SELECT role FROM server_members WHERE server_id=$1 AND user_id=$2", sid, message.from_user.id)
-    if role not in ("owner", "admin"):
-        await message.answer("Создавать приглашения могут только владелец и администратор сервера.")
-        return
-    if await current_plan(message.from_user.id) != "pro":
-        await message.answer("Приглашения участников доступны в тарифе Pro.")
-        return
-    member_count = await p.fetchval("SELECT count(*) FROM server_members WHERE server_id=$1", sid)
-    if member_count >= 10:
-        await message.answer("В Pro можно добавить до 10 участников на сервер.")
-        return
-    raw = secrets.token_urlsafe(18)
-    await p.execute(
-        "INSERT INTO invitations(server_id,token_hash,role,expires_at,created_by) VALUES($1,$2,'viewer',$3,$4)",
-        sid, digest(raw), datetime.now(timezone.utc) + timedelta(hours=24), message.from_user.id
-    )
-    me = await bot.get_me()
-    await message.answer(f"Приглашение на 24 часа (роль viewer):\nhttps://t.me/{me.username}?start=join_{raw}")
-
-@dp.message(Command("join"))
-async def join(message: Message):
-    await ensure_user(message.from_user)
-    parts = message.text.split(maxsplit=1)
-    if len(parts) != 2:
-        await message.answer("Формат: /join КОД")
-        return
-    p = await db()
-    inv = await p.fetchrow(
-        "SELECT * FROM invitations WHERE token_hash=$1 AND used_by IS NULL AND expires_at>now()",
-        digest(parts[1].strip())
-    )
-    if not inv:
-        await message.answer("Приглашение недействительно или истекло.")
-        return
-    async with p.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute(
-                """INSERT INTO server_members(server_id,user_id,role) VALUES($1,$2,$3)
-                   ON CONFLICT(server_id,user_id) DO NOTHING""",
-                inv["server_id"], message.from_user.id, inv["role"]
-            )
-            await conn.execute("UPDATE invitations SET used_by=$1 WHERE id=$2", message.from_user.id, inv["id"])
-    await record_event(message.from_user.id, "invitation_accepted", inv["server_id"])
-    await message.answer("Готово! Сервер добавлен в твой список с ролью viewer.")
+async def addserver(m:Message):
+    await ensure_user(m.from_user); name=m.text.partition(" ")[2].strip()
+    if not name or len(name)>48: await m.answer("Формат: /addserver Название (до 48 символов)"); return
+    p=await db(); limit=5 if await current_plan(m.from_user.id)=="pro" else 1
+    n=await p.fetchval("SELECT count(*) FROM servers WHERE owner_id=$1 AND is_active",m.from_user.id)
+    if n>=limit: await m.answer("Достигнут лимит серверов тарифа."); return
+    token=secrets.token_urlsafe(32)
+    async with p.acquire() as c:
+        async with c.transaction():
+            sid=await c.fetchval("INSERT INTO servers(owner_id,name,agent_token_hash) VALUES($1,$2,$3) RETURNING id",m.from_user.id,name,digest(token))
+            await c.execute("INSERT INTO server_members(server_id,user_id,role) VALUES($1,$2,'owner')",sid,m.from_user.id)
+            await c.execute("INSERT INTO alert_settings(server_id) VALUES($1)",sid)
+    await audit(m.from_user.id,"server_created",sid=sid,details={"name":name})
+    await m.answer(f"Сервер <b>{name}</b> создан. ID <code>{sid}</code>\nКлюч агента (показывается один раз):\n<code>{token}</code>\nНе передавай его другим.")
 
 @dp.message(Command("grant"))
-async def grant(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("Доступ запрещён.")
-        return
-    parts = message.text.split(maxsplit=2)
-    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].split()[0].isdigit():
-        await message.answer("Формат: /grant TELEGRAM_ID ДНИ [примечание]")
-        return
-    target, days = int(parts[1]), int(parts[2].split()[0])
-    if days < 1 or days > 3650:
-        await message.answer("Срок должен быть от 1 до 3650 дней.")
-        return
-    note = parts[2][len(str(days)):].strip() or "Выдано администратором"
-    p = await db()
-    exists = await p.fetchval("SELECT 1 FROM users WHERE telegram_id=$1", target)
-    if not exists:
-        await message.answer("Пользователь ещё не запускал бота. Попроси его нажать /start, затем повтори.")
-        return
-    async with p.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute(
-                "UPDATE subscriptions SET active=FALSE WHERE user_id=$1 AND plan='pro' AND active=TRUE", target
-            )
-            await conn.execute(
-                """INSERT INTO subscriptions(user_id,plan,source,starts_at,expires_at,granted_by,note)
-                   VALUES($1,'pro','admin',now(),now()+($2 * interval '1 day'),$3,$4)""",
-                target, days, message.from_user.id, note
-            )
-            await conn.execute(
-                "INSERT INTO events(user_id,event_type,details) VALUES($1,'admin_grant', $2::jsonb)",
-                target, json.dumps({"days": days, "admin": message.from_user.id, "note": note})
-            )
-    await message.answer(f"✅ Pro выдан пользователю <code>{target}</code> на {days} дн.")
-    try:
-        await bot.send_message(target, f"🎉 Администратор выдал тебе Pro на {days} дней.")
-    except Exception:
-        pass
+async def grant(m:Message):
+    if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
+    a=m.text.split(maxsplit=3)
+    if len(a)<3 or not a[1].isdigit() or not a[2].isdigit(): await m.answer("Формат: /grant TELEGRAM_ID ДНИ [примечание]"); return
+    uid,days=int(a[1]),int(a[2]); note=a[3] if len(a)>3 else "Выдано администратором"
+    if not 1<=days<=3650: await m.answer("Срок должен быть от 1 до 3650 дней."); return
+    p=await db()
+    async with p.acquire() as c:
+        async with c.transaction():
+            exists=await c.fetchval("SELECT 1 FROM users WHERE telegram_id=$1 FOR UPDATE",uid)
+            if not exists: await m.answer("Пользователь ещё не запускал бота. Сначала попроси его отправить /start."); return
+            await c.execute("UPDATE subscriptions SET active=FALSE WHERE user_id=$1 AND plan='pro' AND active",uid)
+            exp=await c.fetchval("""INSERT INTO subscriptions(user_id,plan,source,starts_at,expires_at,granted_by,note)
+            VALUES($1,'pro','admin',now(),now()+($2*interval '1 day'),$3,$4) RETURNING expires_at""",uid,days,m.from_user.id,note)
+            await c.execute("INSERT INTO events(user_id,event_type,details) VALUES($1,'admin_grant',$2::jsonb)",uid,json.dumps({"days":days,"admin":m.from_user.id,"note":note}))
+    await audit(m.from_user.id,"subscription_granted",target=uid,details={"days":days,"note":note})
+    await m.answer(f"✅ Pro сохранён в БД для <code>{uid}</code> на {days} дней. До {exp.strftime('%d.%m.%Y %H:%M UTC')}.")
+    await notify(uid,f"🎉 Тебе выдан Pro на {days} дней. Окончание: {exp.strftime('%d.%m.%Y %H:%M UTC')}.","subscription")
 
 @dp.message(Command("revoke"))
-async def revoke(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("Доступ запрещён.")
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /revoke TELEGRAM_ID")
-        return
-    target = int(parts[1])
-    p = await db()
-    result = await p.execute(
-        "UPDATE subscriptions SET active=FALSE WHERE user_id=$1 AND plan='pro' AND active=TRUE", target
-    )
-    await record_event(message.from_user.id, "admin_revoke", details={"target": target})
-    await message.answer(f"Операция выполнена: {result}.")
-    try:
-        await bot.send_message(target, "ℹ️ Твоя подписка Pro была отключена администратором.")
-    except Exception:
-        pass
+async def revoke(m:Message):
+    if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
+    a=m.text.split(maxsplit=1)
+    if len(a)!=2 or not a[1].isdigit(): await m.answer("Формат: /revoke TELEGRAM_ID"); return
+    uid=int(a[1]); p=await db()
+    res=await p.execute("UPDATE subscriptions SET active=FALSE WHERE user_id=$1 AND plan='pro' AND active",uid)
+    await audit(m.from_user.id,"subscription_revoked",target=uid)
+    await m.answer(f"Операция выполнена: {res}")
+    await notify(uid,"Подписка Pro отключена администратором.","subscription")
 
 @dp.message(Command("admin"))
-async def admin_cmd(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("Доступ запрещён.")
-        return
-    await message.answer("Панель администратора:", reply_markup=admin_keyboard())
+async def admin_cmd(m:Message):
+    if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
+    await m.answer("Админ-панель v5",reply_markup=admin_kb())
 
 @dp.callback_query(F.data.startswith("adm:"))
-async def admin_callbacks(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    action = callback.data.split(":", 1)[1]
-    p = await db()
-    if action == "stats":
-        total_users = await p.fetchval("SELECT count(*) FROM users")
-        users_with_servers = await p.fetchval("SELECT count(DISTINCT owner_id) FROM servers WHERE is_active=TRUE")
-        servers = await p.fetchval("SELECT count(*) FROM servers WHERE is_active=TRUE")
-        pro = await p.fetchval("""SELECT count(DISTINCT user_id) FROM subscriptions
-          WHERE plan='pro' AND active=TRUE AND (expires_at IS NULL OR expires_at>now())""")
-        free = max(0, total_users - pro)
-        payments = await p.fetchrow("SELECT count(*) AS n, coalesce(sum(stars),0) AS stars FROM payments")
-        daily = await p.fetchrow("SELECT count(*) n, coalesce(sum(stars),0) stars FROM payments WHERE created_at>now()-interval '1 day'")
-        weekly = await p.fetchrow("SELECT count(*) n, coalesce(sum(stars),0) stars FROM payments WHERE created_at>now()-interval '7 days'")
-        monthly = await p.fetchrow("SELECT count(*) n, coalesce(sum(stars),0) stars FROM payments WHERE created_at>now()-interval '30 days'")
-        starts = await p.fetchval("SELECT count(*) FROM events WHERE event_type='start'")
-        dau = await p.fetchval("SELECT count(*) FROM users WHERE last_seen_at>now()-interval '1 day'")
-        wau = await p.fetchval("SELECT count(*) FROM users WHERE last_seen_at>now()-interval '7 days'")
-        await callback.message.answer(
-            "<b>Статистика проекта</b>\\n"
-            f"Запусков /start: {starts}\\nУникальных пользователей: {total_users}\\n"
-            f"Пользователей с серверами: {users_with_servers}\\nСерверов: {servers}\\n"
-            f"Free: {free} | Pro: {pro}\\nАктивные за 24 ч / 7 дн.: {dau} / {wau}\\n\\n"
-            f"Покупки всего: {payments['n']} на {payments['stars']} ⭐\\n"
-            f"За сутки: {daily['n']} на {daily['stars']} ⭐\\n"
-            f"За 7 дней: {weekly['n']} на {weekly['stars']} ⭐\\n"
-            f"За 30 дней: {monthly['n']} на {monthly['stars']} ⭐"
-        )
-    elif action == "perf":
-        row = await p.fetchrow(
-            """SELECT count(*) n, coalesce(round(avg(duration_ms)::numeric,1),0) avg_ms,
-                      coalesce(round(percentile_cont(0.95) within group(order by duration_ms)::numeric,1),0) p95_ms
-               FROM performance_samples WHERE created_at>now()-interval '24 hours'"""
-        )
-        await callback.message.answer(
-            "<b>Производительность за 24 часа</b>\n"
-            f"Измерений: {row['n']}\nСреднее время обработки: {row['avg_ms']} мс\n"
-            f"P95: {row['p95_ms']} мс\n"
-            "CPU/RAM Render, Telegram API и БД будут отображаться после подключения расширенных измерителей."
-        )
-    elif action == "grant_help":
-        await callback.message.answer("Выдать Pro: <code>/grant TELEGRAM_ID ДНИ примечание</code>")
-    elif action == "revoke_help":
-        await callback.message.answer("Отозвать Pro: <code>/revoke TELEGRAM_ID</code>")
-    await callback.answer()
+async def admin_cb(c:CallbackQuery):
+    if not is_admin(c.from_user.id): await c.answer("Доступ запрещён",show_alert=True); return
+    p=await db(); act=c.data.split(":")[1]
+    if act=="stats":
+        u=await p.fetchval("SELECT count(*) FROM users"); s=await p.fetchval("SELECT count(*) FROM servers WHERE is_active")
+        pro=await p.fetchval("SELECT count(DISTINCT user_id) FROM subscriptions WHERE plan='pro' AND active AND (expires_at IS NULL OR expires_at>now())")
+        await c.message.answer(f"<b>Статистика</b>\nПользователей: {u}\nСерверов: {s}\nАктивных Pro: {pro}")
+    elif act=="diag":
+        await p.fetchval("SELECT 1"); me=await bot.get_me()
+        total=await p.fetchval("SELECT count(*) FROM servers WHERE is_active")
+        alive=await p.fetchval("SELECT count(*) FROM servers WHERE is_active AND agent_last_seen>now()-interval '3 minutes'")
+        await c.message.answer(f"<b>Диагностика</b>\n✅ PostgreSQL: доступна\n✅ Telegram API: @{me.username}\nАгенты на связи: {alive}/{total}\nПроверено: {datetime.now(timezone.utc).strftime('%d.%m.%Y %H:%M:%S UTC')}")
+    elif act=="lookup":
+        lookup_wait.add(c.from_user.id); await c.message.answer("Отправь Telegram ID или @username.")
+    elif act=="servers":
+        rows=await p.fetch("""SELECT s.id,s.name,s.owner_id,s.agent_last_seen,m.online,m.cpu,m.ram,m.disk FROM servers s
+        LEFT JOIN latest_metrics m ON m.server_id=s.id WHERE s.is_active ORDER BY s.id LIMIT 40""")
+        await c.message.answer("\n".join([f"#{r['id']} {r['name']} | владелец {r['owner_id']} | {'online' if r['online'] else 'offline/нет данных'} | CPU {r['cpu']}% RAM {r['ram']}%" for r in rows]) or "Серверов нет.")
+    elif act=="grant": await c.message.answer("Команда: <code>/grant TELEGRAM_ID ДНИ примечание</code>")
+    elif act=="revoke": await c.message.answer("Команда: <code>/revoke TELEGRAM_ID</code>")
+    await c.answer()
 
-@dp.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery):
-    await query.answer(ok=False, error_message="Оплата Stars будет включена после завершения тестирования v4.")
+@dp.message(F.text & ~F.text.startswith("/"))
+async def text_router(m:Message):
+    uid=m.from_user.id; t=m.text.strip(); p=await db()
+    if uid in lookup_wait:
+        lookup_wait.discard(uid)
+        if t.isdigit(): target=int(t)
+        elif t.startswith("@"):
+            target=await p.fetchval("SELECT telegram_id FROM users WHERE lower(username)=lower($1)",t[1:])
+        else: target=None
+        await m.answer(await profile(target) if target else "Пользователь не найден (он должен запустить /start)."); return
+    if t=="👤 Профиль": await m.answer(await profile(uid))
+    elif t=="📊 Мониторинг":
+        ss=await user_servers(uid); out=["<b>Мониторинг</b>"]
+        for s in ss:
+            r=await p.fetchrow("SELECT * FROM latest_metrics WHERE server_id=$1",s["id"])
+            if not r: out.append(f"{s['name']}: агент не передавал данные"); continue
+            fresh=r["sampled_at"]>datetime.now(timezone.utc)-timedelta(seconds=180)
+            st=("🟢 онлайн" if r["online"] else "🔴 оффлайн") if fresh else "🟠 агент не отвечает"
+            out.append(f"{s['name']}: {st}; CPU {r['cpu']}%, RAM {r['ram']}%, диск {r['disk']}%")
+        await m.answer("\n".join(out) if ss else "Серверов пока нет.")
+    elif t=="🖥 Мои серверы":
+        ss=await user_servers(uid); await m.answer("\n".join(f"#{s['id']} {s['name']} — {s['role']}" for s in ss) or "Серверов пока нет.")
+    elif t=="🔔 Уведомления":
+        r=await p.fetchrow("SELECT * FROM notification_settings WHERE user_id=$1",uid)
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Все",callback_data="nt:enabled")],
+        [InlineKeyboardButton(text="Подписки",callback_data="nt:subscription_alerts"),InlineKeyboardButton(text="Серверы",callback_data="nt:server_alerts")],
+        [InlineKeyboardButton(text="Нагрузка",callback_data="nt:resource_alerts")]])
+        await m.answer(f"Уведомления: {'включены' if r['enabled'] else 'выключены'}",reply_markup=kb)
+    elif t=="📜 Журнал":
+        rows=await p.fetch("SELECT event_type,created_at FROM events WHERE user_id=$1 ORDER BY id DESC LIMIT 10",uid)
+        await m.answer("\n".join(f"{r['created_at'].strftime('%d.%m %H:%M')} — {r['event_type']}" for r in rows) or "Журнал пока пуст.")
+    elif t=="💎 Тарифы": await m.answer(f"Текущий тариф: {(await current_plan(uid)).upper()}\nFree — 1 сервер.\nPro — до 5 серверов. Автоматические платежи Stars пока отключены.")
+    elif t=="🛠 Админ-панель":
+        if is_admin(uid): await m.answer("Админ-панель:",reply_markup=admin_kb())
+        else: await m.answer("Доступ запрещён.")
 
-@dp.message(F.successful_payment)
-async def successful_payment(message: Message):
-    # Fail closed until payment products and Telegram subscription lifecycle are fully verified.
-    await message.answer("Платёж получен, но автоматическая активация пока отключена. Обратись к администратору.")
-    log.warning("Unexpected successful payment from %s", message.from_user.id)
+@dp.callback_query(F.data.startswith("nt:"))
+async def notif_cb(c:CallbackQuery):
+    col=c.data.split(":")[1]
+    if col not in ("enabled","subscription_alerts","server_alerts","resource_alerts"): await c.answer(); return
+    p=await db(); old=await p.fetchval(f"SELECT {col} FROM notification_settings WHERE user_id=$1",c.from_user.id)
+    await p.execute(f"UPDATE notification_settings SET {col}=$1 WHERE user_id=$2",not old,c.from_user.id)
+    r=await p.fetchrow("SELECT * FROM notification_settings WHERE user_id=$1",c.from_user.id)
+    await c.message.edit_text(f"Все: {r['enabled']}\nПодписки: {r['subscription_alerts']}\nСерверы: {r['server_alerts']}\nНагрузка: {r['resource_alerts']}")
+    await c.answer("Настройка обновлена")
 
-@web.middleware
-async def timing_middleware(request, handler):
-    started = time.perf_counter()
+@dp.message(Command("support"))
+async def support(m:Message):
+    a=m.text.split()
+    if len(a)!=2 or not a[1].isdigit(): await m.answer("Формат: /support ID_СЕРВЕРА"); return
+    sid=int(a[1]); p=await db()
+    role=await p.fetchval("SELECT role FROM server_members WHERE server_id=$1 AND user_id=$2",sid,m.from_user.id)
+    if role!="owner": await m.answer("Запросить поддержку может только владелец."); return
+    rid=await p.fetchval("INSERT INTO support_requests(server_id,owner_id) VALUES($1,$2) RETURNING id",sid,m.from_user.id)
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Разрешить 30 минут",callback_data=f"sp:yes:{rid}"),InlineKeyboardButton(text="Отклонить",callback_data=f"sp:no:{rid}")]])
+    await bot.send_message(ADMIN_ID,f"Запрос поддержки #{rid}, сервер {sid}, владелец {m.from_user.id}",reply_markup=kb)
+    await m.answer(f"Запрос #{rid} отправлен администратору.")
+
+@dp.callback_query(F.data.startswith("sp:"))
+async def support_cb(c:CallbackQuery):
+    if not is_admin(c.from_user.id): await c.answer("Доступ запрещён",show_alert=True); return
+    _,choice,rid=c.data.split(":"); p=await db()
+    r=await p.fetchrow("SELECT * FROM support_requests WHERE id=$1 AND status='pending'",int(rid))
+    if not r: await c.answer("Запрос уже обработан",show_alert=True); return
+    if choice=="yes":
+        await p.execute("UPDATE support_requests SET status='approved',approved_at=now(),expires_at=now()+interval '30 minutes' WHERE id=$1",int(rid))
+        await notify(r["owner_id"],f"Запрос поддержки одобрен на 30 минут для сервера #{r['server_id']}. Пока это разрешение на диагностику в боте; удалённая консоль не реализована.")
+    else:
+        await p.execute("UPDATE support_requests SET status='denied' WHERE id=$1",int(rid))
+        await notify(r["owner_id"],f"Запрос поддержки для сервера #{r['server_id']} отклонён.")
+    await audit(ADMIN_ID,"support_"+choice,target=r["owner_id"],sid=r["server_id"],details={"request_id":int(rid)})
+    await c.message.answer("Решение сохранено."); await c.answer()
+
+async def expiry_worker():
+    while True:
+        try:
+            p=await db()
+            rows=await p.fetch("""UPDATE subscriptions SET active=FALSE WHERE plan='pro' AND active AND expires_at IS NOT NULL AND expires_at<=now() RETURNING user_id""")
+            for r in rows:
+                await notify(r["user_id"],"Срок подписки Pro закончился. Тариф переключён на Free.","subscription")
+                await audit(None,"subscription_expired",target=r["user_id"])
+        except Exception: log.exception("Expiry worker error")
+        await asyncio.sleep(60)
+
+async def agent_auth(req):
+    token=req.headers.get("Authorization","").removeprefix("Bearer ").strip()
+    if not token: raise web.HTTPUnauthorized()
+    p=await db(); sid=await p.fetchval("SELECT id FROM servers WHERE agent_token_hash=$1 AND is_active",digest(token))
+    if not sid: raise web.HTTPUnauthorized()
+    return sid
+
+async def agent_metrics(req):
+    sid=await agent_auth(req)
     try:
-        return await handler(request)
+        d=await req.json(); cpu=float(d["cpu"]); ram=float(d["ram"]); disk=float(d["disk"])
+        if any(not 0<=v<=100 for v in (cpu,ram,disk)): raise ValueError()
+        players=int(d.get("players",0)); online=bool(d.get("online",False)); tps=d.get("tps")
+    except Exception: raise web.HTTPBadRequest(text="Invalid metrics")
+    p=await db()
+    await p.execute("""INSERT INTO latest_metrics(server_id,cpu,ram,disk,players,online,tps,sampled_at,java_pid)
+    VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8) ON CONFLICT(server_id) DO UPDATE SET cpu=EXCLUDED.cpu,ram=EXCLUDED.ram,disk=EXCLUDED.disk,
+    players=EXCLUDED.players,online=EXCLUDED.online,tps=EXCLUDED.tps,sampled_at=now(),java_pid=EXCLUDED.java_pid""",
+    sid,cpu,ram,disk,players,online,tps,d.get("java_pid"))
+    await p.execute("UPDATE servers SET agent_last_seen=now() WHERE id=$1",sid)
+    cfg=await p.fetchrow("SELECT * FROM alert_settings WHERE server_id=$1 AND enabled",sid)
+    if cfg:
+        for metric,val,warn,crit in [("cpu",cpu,cfg["cpu_warning"],cfg["cpu_critical"]),("ram",ram,cfg["ram_warning"],cfg["ram_critical"]),("disk",disk,cfg["disk_warning"],95)]:
+            sev="critical" if val>=crit else "warning" if val>=warn else "normal"
+            prev=await p.fetchrow("SELECT severity,last_sent_at FROM alert_state WHERE server_id=$1 AND metric=$2",sid,metric)
+            send=sev!="normal" and (not prev or prev["severity"]!=sev or prev["last_sent_at"]<datetime.now(timezone.utc)-timedelta(minutes=30))
+            if sev=="normal" and prev: await p.execute("DELETE FROM alert_state WHERE server_id=$1 AND metric=$2",sid,metric)
+            elif send:
+                await p.execute("""INSERT INTO alert_state(server_id,metric,severity,last_sent_at) VALUES($1,$2,$3,now())
+                ON CONFLICT(server_id,metric) DO UPDATE SET severity=EXCLUDED.severity,last_sent_at=now()""",sid,metric,sev)
+                members=await p.fetch("SELECT user_id FROM server_members WHERE server_id=$1",sid)
+                name=await p.fetchval("SELECT name FROM servers WHERE id=$1",sid)
+                for x in members: await notify(x["user_id"],f"⚠️ {name}: {metric.upper()} {val:.1f}% ({sev})","resource")
+    return web.json_response({"ok":True})
+
+async def health(req): return web.json_response({"status":"ok","service":"mc-server-control-v5"})
+async def timing(req,handler):
+    start=time.perf_counter()
+    try: return await handler(req)
     finally:
-        if request.path.startswith("/telegram/"):
-            elapsed = (time.perf_counter() - started) * 1000
-            try:
-                p = await db()
-                await p.execute(
-                    "INSERT INTO performance_samples(update_type,duration_ms) VALUES($1,$2)",
-                    "telegram_http", elapsed
-                )
-            except Exception:
-                log.exception("Could not save performance sample")
+        if req.path.startswith("/telegram/") and pool:
+            try: await pool.execute("INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",(time.perf_counter()-start)*1000)
+            except Exception: log.exception("performance sample failed")
 
-async def health(request):
-    return web.json_response({"status": "ok", "service": "mc-server-control-v4"})
-
-async def agent_auth(request):
-    token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    if not token:
-        raise web.HTTPUnauthorized()
-    p = await db()
-    row = await p.fetchrow("SELECT id FROM servers WHERE agent_token_hash=$1 AND is_active=TRUE", digest(token))
-    if not row:
-        raise web.HTTPUnauthorized()
-    return row["id"]
-
-async def agent_metrics(request):
-    sid = await agent_auth(request)
-    try:
-        data = await request.json()
-        cpu = float(data.get("cpu", 0))
-        ram = float(data.get("ram", 0))
-        disk = float(data.get("disk", 0))
-        players = int(data.get("players", 0))
-        online = bool(data.get("online", False))
-        tps = data.get("tps")
-        if any(v < 0 or v > 100 for v in (cpu, ram, disk)) or players < 0:
-            raise ValueError("out of range")
-    except Exception:
-        raise web.HTTPBadRequest(text="Invalid metrics")
-    p = await db()
-    async with p.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute(
-                """INSERT INTO latest_metrics(server_id,cpu,ram,disk,players,online,tps,sampled_at)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,now())
-                   ON CONFLICT(server_id) DO UPDATE SET cpu=EXCLUDED.cpu,ram=EXCLUDED.ram,
-                   disk=EXCLUDED.disk,players=EXCLUDED.players,online=EXCLUDED.online,
-                   tps=EXCLUDED.tps,sampled_at=now()""",
-                sid, cpu, ram, disk, players, online, tps
-            )
-            await conn.execute("UPDATE servers SET agent_last_seen=now() WHERE id=$1", sid)
-
-    # Threshold alerts with per-metric cooldown/state to avoid flooding.
-    settings = await p.fetchrow("SELECT * FROM alert_settings WHERE server_id=$1 AND enabled=TRUE", sid)
-    if settings:
-        checks = [
-            ("cpu", cpu, settings["cpu_warning"], settings["cpu_critical"]),
-            ("ram", ram, settings["ram_warning"], settings["ram_critical"]),
-            ("disk", disk, settings["disk_warning"], 95),
-        ]
-        server = await p.fetchrow("SELECT name,owner_id FROM servers WHERE id=$1", sid)
-        recipients = await p.fetch("SELECT user_id FROM server_members WHERE server_id=$1", sid)
-        for metric, value, warning, critical in checks:
-            severity = "critical" if value >= critical else ("warning" if value >= warning else "normal")
-            previous = await p.fetchrow("SELECT severity,last_sent_at FROM alert_state WHERE server_id=$1 AND metric=$2", sid, metric)
-            should_send = severity != "normal" and (
-                previous is None or previous["severity"] != severity or
-                previous["last_sent_at"] < datetime.now(timezone.utc) - timedelta(minutes=30)
-            )
-            if severity == "normal" and previous:
-                await p.execute("DELETE FROM alert_state WHERE server_id=$1 AND metric=$2", sid, metric)
-            elif should_send:
-                await p.execute(
-                    """INSERT INTO alert_state(server_id,metric,severity,last_sent_at) VALUES($1,$2,$3,now())
-                       ON CONFLICT(server_id,metric) DO UPDATE SET severity=EXCLUDED.severity,last_sent_at=now()""",
-                    sid, metric, severity
-                )
-                label = "КРИТИЧЕСКАЯ НАГРУЗКА" if severity == "critical" else "Повышенная нагрузка"
-                for recipient in recipients:
-                    try:
-                        await bot.send_message(
-                            recipient["user_id"],
-                            f"⚠️ <b>{label}</b> на сервере {server['name']}: {metric.upper()} = {value:.1f}%"
-                        )
-                    except Exception:
-                        log.info("Could not send alert to %s", recipient["user_id"])
-    return web.json_response({"ok": True})
-
-async def agent_poll(request):
-    sid = await agent_auth(request)
-    p = await db()
-    row = await p.fetchrow(
-        "SELECT id,command FROM command_queue WHERE server_id=$1 AND status='pending' ORDER BY id LIMIT 1",
-        sid
-    )
-    if not row:
-        return web.json_response({"command": None})
-    await p.execute("UPDATE command_queue SET status='sent' WHERE id=$1", row["id"])
-    return web.json_response({"id": row["id"], "command": row["command"]})
-
-async def agent_command_result(request):
-    sid = await agent_auth(request)
-    data = await request.json()
-    cid = int(data.get("id", 0))
-    result = str(data.get("result", ""))[:4000]
-    p = await db()
-    await p.execute(
-        """UPDATE command_queue SET status='completed',result=$1,completed_at=now()
-           WHERE id=$2 AND server_id=$3 AND status='sent'""", result, cid, sid
-    )
-    return web.json_response({"ok": True})
-
-async def on_startup(app):
+async def startup(app):
     global pool
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=15)
-    async with pool.acquire() as conn:
-        await conn.execute(SCHEMA)
-    await bot.set_webhook(WEBHOOK_URL, secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
-    log.info("Webhook set: %s", WEBHOOK_URL)
-
-async def on_cleanup(app):
-    if pool:
-        await pool.close()
+    pool=await asyncpg.create_pool(DATABASE_URL,min_size=1,max_size=5,command_timeout=15)
+    async with pool.acquire() as c: await c.execute(SCHEMA)
+    await bot.set_webhook(PUBLIC_URL+WEBHOOK_PATH,secret_token=WEBHOOK_SECRET,drop_pending_updates=True)
+    app["expiry_task"]=asyncio.create_task(expiry_worker())
+async def cleanup(app):
+    app["expiry_task"].cancel()
+    if pool: await pool.close()
     await bot.session.close()
-
 def main():
-    app = web.Application(middlewares=[timing_middleware])
-    app.router.add_get("/healthz", health)
-    app.router.add_post("/api/agent/metrics", agent_metrics)
-    app.router.add_get("/api/agent/poll", agent_poll)
-    app.router.add_post("/api/agent/command-result", agent_command_result)
-    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path=WEBHOOK_PATH)
-    setup_application(app, dp, bot=bot)
-    app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
-    web.run_app(app, host="0.0.0.0", port=PORT)
-
-if __name__ == "__main__":
-    main()
+    app=web.Application(middlewares=[timing])
+    app.router.add_get("/healthz",health)
+    app.router.add_post("/api/agent/metrics",agent_metrics)
+    SimpleRequestHandler(dispatcher=dp,bot=bot,secret_token=WEBHOOK_SECRET).register(app,path=WEBHOOK_PATH)
+    setup_application(app,dp,bot=bot)
+    app.on_startup.append(startup); app.on_cleanup.append(cleanup)
+    web.run_app(app,host="0.0.0.0",port=PORT)
+if __name__=="__main__": main()
