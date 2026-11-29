@@ -1,6 +1,8 @@
-import asyncio, hashlib, json, logging, os, secrets, time
+import asyncio, hashlib, json, logging, os, secrets, time, platform, urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+import psutil
+from html import escape
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -11,13 +13,22 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardB
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
-log=logging.getLogger("mcsc-v5")
+log=logging.getLogger("mcsc-v6")
 BOT_TOKEN=os.environ["BOT_TOKEN"]
 DATABASE_URL=os.environ["DATABASE_URL"]
 PUBLIC_URL=os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
 WEBHOOK_SECRET=os.environ["WEBHOOK_SECRET"]
 ADMIN_ID=int(os.environ["ADMIN_TELEGRAM_ID"])
 PORT=int(os.getenv("PORT","10000"))
+GITHUB_TOKEN=os.getenv("GITHUB_TOKEN","")
+GITHUB_REPOSITORY=os.getenv("GITHUB_REPOSITORY","") # owner/repo
+RENDER_API_KEY=os.getenv("RENDER_API_KEY","")
+RENDER_SERVICE_ID=os.getenv("RENDER_SERVICE_ID","")
+MONITOR_INTERVAL_DEFAULT=60
+SUPPORT_WAIT=set()
+MODERATOR_LOOKUP_WAIT=set()
+MONITOR_TASKS={}
+USER_PAGE_SIZE=8
 WEBHOOK_PATH=f"/telegram/{WEBHOOK_SECRET}"
 pool: Optional[asyncpg.Pool]=None
 bot=Bot(BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -39,10 +50,28 @@ CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,user_id BIGINT,server
 CREATE TABLE IF NOT EXISTS audit_log(id BIGSERIAL PRIMARY KEY,actor_id BIGINT,target_user_id BIGINT,server_id BIGINT,action TEXT,details JSONB DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS support_requests(id BIGSERIAL PRIMARY KEY,server_id BIGINT REFERENCES servers(id) ON DELETE CASCADE,owner_id BIGINT,status TEXT DEFAULT 'pending',requested_at TIMESTAMPTZ DEFAULT now(),approved_at TIMESTAMPTZ,expires_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
 CREATE TABLE IF NOT EXISTS performance_samples(id BIGSERIAL PRIMARY KEY,update_type TEXT,duration_ms REAL,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS staff_roles(user_id BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,role TEXT NOT NULL CHECK(role IN('moderator')),assigned_by BIGINT,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS support_tickets(id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(telegram_id),username TEXT,subject TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'new' CHECK(status IN('new','in_progress','waiting_user','closed')),assigned_to BIGINT,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS support_messages(id BIGSERIAL PRIMARY KEY,ticket_id BIGINT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,sender_id BIGINT NOT NULL, sender_role TEXT NOT NULL, body TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS support_ticket_user_idx ON support_tickets(user_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS support_messages_ticket_idx ON support_messages(ticket_id,id);
+INSERT INTO app_settings(key,value) VALUES('monitor_interval','60') ON CONFLICT(key) DO NOTHING;
 """
 
 def digest(x): return hashlib.sha256(x.encode()).hexdigest()
 def is_admin(uid): return uid==ADMIN_ID
+async def is_moderator(uid):
+    if is_admin(uid): return True
+    p=await db(); return bool(await p.fetchval("SELECT 1 FROM staff_roles WHERE user_id=$1",uid))
+async def staff_ids():
+    p=await db(); rows=await p.fetch("SELECT user_id FROM staff_roles")
+    return list({ADMIN_ID,*[r['user_id'] for r in rows]})
+async def setting(key, default):
+    p=await db(); v=await p.fetchval("SELECT value FROM app_settings WHERE key=$1",key)
+    return v if v is not None else default
+async def set_setting(key,value):
+    p=await db(); await p.execute("INSERT INTO app_settings(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",key,str(value))
 async def db():
     if pool is None: raise RuntimeError("Database is not ready")
     return pool
@@ -79,6 +108,7 @@ def main_menu(uid):
     rows=[[KeyboardButton(text="👤 Профиль"),KeyboardButton(text="📊 Мониторинг")],
     [KeyboardButton(text="🖥 Мои серверы"),KeyboardButton(text="🔔 Уведомления")],
     [KeyboardButton(text="📜 Журнал"),KeyboardButton(text="💎 Тарифы")]]
+    rows.append([KeyboardButton(text="🆘 Поддержка")])
     if is_admin(uid): rows.append([KeyboardButton(text="🛠 Админ-панель")])
     return ReplyKeyboardMarkup(keyboard=rows,resize_keyboard=True)
 
@@ -86,7 +116,11 @@ def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="📈 Статистика",callback_data="adm:stats"),InlineKeyboardButton(text="🩺 Диагностика",callback_data="adm:diag")],
     [InlineKeyboardButton(text="🔎 Найти пользователя",callback_data="adm:lookup"),InlineKeyboardButton(text="🖥 Все серверы",callback_data="adm:servers")],
-    [InlineKeyboardButton(text="🎟 Выдать Pro",callback_data="adm:grant"),InlineKeyboardButton(text="⛔ Отозвать Pro",callback_data="adm:revoke")]])
+    [InlineKeyboardButton(text="🎟 Выдать Pro",callback_data="adm:grant"),InlineKeyboardButton(text="⛔ Отозвать Pro",callback_data="adm:revoke")],
+    [InlineKeyboardButton(text="👥 Все пользователи",callback_data="adm:users:0")],
+    [InlineKeyboardButton(text="🖥 Мониторинг бота",callback_data="adm:monitor"),InlineKeyboardButton(text="⏱ Интервал",callback_data="adm:interval")],
+    [InlineKeyboardButton(text="🆘 Заявки поддержки",callback_data="adm:tickets")],
+    [InlineKeyboardButton(text="🛡 Модераторы",callback_data="adm:mods")]])
 
 async def user_servers(uid):
     p=await db()
@@ -174,7 +208,90 @@ async def revoke(m:Message):
 @dp.message(Command("admin"))
 async def admin_cmd(m:Message):
     if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
-    await m.answer("Админ-панель v5",reply_markup=admin_kb())
+    await m.answer("Админ-панель v6",reply_markup=admin_kb())
+
+async def monitor_report():
+    p=await db()
+    started=time.perf_counter(); await p.fetchval("SELECT 1"); db_ms=(time.perf_counter()-started)*1000
+    counts=await p.fetchrow("""SELECT (SELECT count(*) FROM users) users,
+      (SELECT count(*) FROM users WHERE last_seen_at>now()-interval '24 hours') active24,
+      (SELECT count(*) FROM servers WHERE is_active) servers,
+      (SELECT count(*) FROM subscriptions WHERE plan='pro' AND active AND (expires_at IS NULL OR expires_at>now())) pro,
+      (SELECT count(*) FROM support_tickets WHERE status<>'closed') open_tickets,
+      (SELECT count(*) FROM support_tickets) tickets,
+      (SELECT count(*) FROM support_messages) support_messages,
+      (SELECT count(*) FROM latest_metrics) metric_rows,
+      (SELECT count(*) FROM events) events""")
+    size=await p.fetchrow("""SELECT pg_size_pretty(pg_database_size(current_database())) pretty,
+      pg_database_size(current_database()) bytes""")
+    tables=await p.fetch("""SELECT relname,pg_total_relation_size(relid) bytes FROM pg_catalog.pg_statio_user_tables ORDER BY bytes DESC LIMIT 5""")
+    proc=psutil.Process(os.getpid()); mem=proc.memory_info().rss/1024/1024
+    cpu=psutil.cpu_percent(interval=None)
+    disk=psutil.disk_usage('/').percent
+    uptime=time.time()-psutil.Process(os.getpid()).create_time()
+    try:
+        me=await bot.get_me(); tg="доступен (@"+(me.username or "bot")+")"
+    except Exception: tg="ошибка доступа"
+    lines=["<b>🖥 Мониторинг MC Server Control v6</b>",f"CPU процесса/системы: {cpu:.1f}%",f"RAM процесса: {mem:.1f} МБ",f"Диск контейнера: {disk:.1f}%",f"Время работы процесса: {int(uptime//3600)} ч {int((uptime%3600)//60)} мин","", "<b>👥 Пользователи и данные</b>",f"Всего пользователей: {counts['users']}",f"Активны за 24 часа: {counts['active24']}",f"Активных Pro: {counts['pro']}",f"Подключено серверов: {counts['servers']}",f"Заявок поддержки: {counts['tickets']} (открыто {counts['open_tickets']})",f"Сообщений поддержки: {counts['support_messages']}",f"Записей метрик: {counts['metric_rows']}",f"Событий: {counts['events']}","", "<b>🗄 PostgreSQL</b>",f"Размер базы: {size['pretty']} ({size['bytes']:,} байт)",f"Задержка простого запроса: {db_ms:.1f} мс", "Крупнейшие таблицы:"]
+    lines += [f"• {r['relname']}: {r['bytes']/1024:.1f} КБ" for r in tables]
+    lines += ["",f"Telegram API: {tg}",f"Интервал автообновления: {await setting('monitor_interval','60')} сек",f"Python: {platform.python_version()}"]
+    lines += await external_monitor_lines()
+    return "\n".join(lines)
+
+async def external_monitor_lines():
+    out=["", "<b>☁️ Внешние платформы</b>"]
+    if GITHUB_REPOSITORY:
+        try:
+            headers={"Accept":"application/vnd.github+json"}
+            if GITHUB_TOKEN: headers["Authorization"]="Bearer "+GITHUB_TOKEN
+            timeout=__import__('aiohttp').ClientTimeout(total=8)
+            async with __import__('aiohttp').ClientSession(timeout=timeout) as session:
+                async with session.get("https://api.github.com/repos/"+GITHUB_REPOSITORY,headers=headers) as resp:
+                    if resp.status==200:
+                        d=await resp.json(); out += [f"GitHub: {GITHUB_REPOSITORY}",f"Размер репозитория: {d.get('size',0)/1024:.2f} МБ",f"Открытых issues: {d.get('open_issues_count',0)}",f"Ветка по умолчанию: {d.get('default_branch','—')}"]
+                    else: out.append(f"GitHub: API вернул HTTP {resp.status}")
+        except Exception as e: out.append("GitHub: недоступен ("+type(e).__name__+")")
+    else: out.append("GitHub: не настроен (нужен GITHUB_REPOSITORY)")
+    if RENDER_API_KEY and RENDER_SERVICE_ID:
+        try:
+            headers={"Authorization":"Bearer "+RENDER_API_KEY}
+            async with __import__('aiohttp').ClientSession(timeout=__import__('aiohttp').ClientTimeout(total=8)) as session:
+                async with session.get("https://api.render.com/v1/services/"+urllib.parse.quote(RENDER_SERVICE_ID,safe=''),headers=headers) as resp:
+                    if resp.status==200:
+                        d=await resp.json(); out.append("Render API: доступен; сервис "+str(d.get('name','—')))
+                    else: out.append(f"Render API: HTTP {resp.status}")
+        except Exception as e: out.append("Render API: недоступен ("+type(e).__name__+")")
+    else: out.append("Render API: не настроен; CPU/RAM сервиса могут быть недоступны")
+    return out
+
+async def users_page(page):
+    p=await db(); page=max(0,page); total=await p.fetchval("SELECT count(*) FROM users")
+    rows=await p.fetch("""SELECT u.telegram_id,u.username,u.created_at,
+      EXISTS(SELECT 1 FROM subscriptions s WHERE s.user_id=u.telegram_id AND s.active AND (s.expires_at IS NULL OR s.expires_at>now())) has_sub,
+      (SELECT plan FROM subscriptions s WHERE s.user_id=u.telegram_id AND s.active AND (s.expires_at IS NULL OR s.expires_at>now()) ORDER BY (plan='pro') DESC LIMIT 1) plan,
+      (SELECT count(*) FROM servers s JOIN server_members m ON m.server_id=s.id WHERE m.user_id=u.telegram_id AND s.is_active) server_count
+      FROM users u ORDER BY u.created_at DESC LIMIT $1 OFFSET $2""",USER_PAGE_SIZE,page*USER_PAGE_SIZE)
+    lines=[f"<b>👥 Пользователи — страница {page+1}</b>",f"Всего: {total}",""]
+    kb=[]
+    for r in rows:
+        who='@'+r['username'] if r['username'] else str(r['telegram_id'])
+        sub=(r['plan'] or 'FREE').upper() if r['has_sub'] else 'FREE'
+        lines.append(f"<b>{escape(who)}</b> · {r['created_at'].strftime('%d.%m.%Y')} · {sub} · серверов: {r['server_count']}")
+        kb.append([InlineKeyboardButton(text=f"Открыть {who[:25]}",callback_data=f"adm:user:{r['telegram_id']}")])
+    nav=[]
+    if page>0: nav.append(InlineKeyboardButton(text="⬅️",callback_data=f"adm:users:{page-1}"))
+    if (page+1)*USER_PAGE_SIZE<total: nav.append(InlineKeyboardButton(text="➡️",callback_data=f"adm:users:{page+1}"))
+    if nav: kb.append(nav)
+    kb.append([InlineKeyboardButton(text="🔎 Поиск",callback_data="adm:lookup")])
+    return "\n".join(lines),InlineKeyboardMarkup(inline_keyboard=kb)
+
+async def ticket_notify_staff(ticket_id, user_id, body):
+    p=await db(); u=await p.fetchrow("SELECT username FROM users WHERE telegram_id=$1",user_id)
+    who='@'+u['username'] if u and u['username'] else str(user_id)
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть заявку",callback_data=f"sup:open:{ticket_id}")]])
+    for staff in await staff_ids():
+        try: await bot.send_message(staff,f"🆘 <b>Новая заявка #{ticket_id}</b>\nОт: {escape(who)}\nID: <code>{user_id}</code>\n\n{escape(body[:2500])}",reply_markup=kb)
+        except Exception: log.warning("Support notification failed for %s",staff)
 
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_cb(c:CallbackQuery):
@@ -197,11 +314,120 @@ async def admin_cb(c:CallbackQuery):
         await c.message.answer("\n".join([f"#{r['id']} {r['name']} | владелец {r['owner_id']} | {'online' if r['online'] else 'offline/нет данных'} | CPU {r['cpu']}% RAM {r['ram']}%" for r in rows]) or "Серверов нет.")
     elif act=="grant": await c.message.answer("Команда: <code>/grant TELEGRAM_ID ДНИ примечание</code>")
     elif act=="revoke": await c.message.answer("Команда: <code>/revoke TELEGRAM_ID</code>")
+    elif act=="monitor":
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="adm:monitor_refresh"),InlineKeyboardButton(text="▶️ Автообновление",callback_data="adm:monitor_auto")]])
+        await c.message.answer(await monitor_report(),reply_markup=kb)
+    elif act=="monitor_refresh":
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="adm:monitor_refresh"),InlineKeyboardButton(text="▶️ Автообновление",callback_data="adm:monitor_auto")]])
+        await c.message.edit_text(await monitor_report(),reply_markup=kb)
+    elif act=="monitor_auto":
+        old=MONITOR_TASKS.get(c.from_user.id)
+        if old and not old.done(): old.cancel()
+        msg=c.message
+        async def auto_update():
+            try:
+                while True:
+                    delay=max(10,min(300,int(await setting('monitor_interval','60'))))
+                    await asyncio.sleep(delay)
+                    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="adm:monitor_refresh"),InlineKeyboardButton(text="⏹ Остановить автообновление",callback_data="adm:monitor_stop")]])
+                    await msg.edit_text(await monitor_report(),reply_markup=kb)
+            except asyncio.CancelledError: pass
+            except Exception as e: log.warning("Monitor auto refresh stopped: %s",type(e).__name__)
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="adm:monitor_refresh"),InlineKeyboardButton(text="⏹ Остановить автообновление",callback_data="adm:monitor_stop")]])
+        await c.message.edit_text(await monitor_report()+"\n\n⏱ Автообновление включено.",reply_markup=kb)
+        MONITOR_TASKS[c.from_user.id]=asyncio.create_task(auto_update())
+    elif act=="monitor_stop":
+        task=MONITOR_TASKS.pop(c.from_user.id,None)
+        if task: task.cancel()
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="adm:monitor_refresh"),InlineKeyboardButton(text="▶️ Автообновление",callback_data="adm:monitor_auto")]])
+        await c.message.edit_text(await monitor_report()+"\n\n⏹ Автообновление остановлено.",reply_markup=kb)
+    elif act=="interval":
+        val=int(await setting('monitor_interval','60'))
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=x,callback_data='adm:setinterval:'+x.split()[0]) for x in ['10 сек','30 сек']],[InlineKeyboardButton(text=x,callback_data='adm:setinterval:'+x.split()[0]) for x in ['60 сек','300 сек']]])
+        await c.message.answer(f"Текущий интервал: {val} сек. Выбери частоту обновления показателей панели:",reply_markup=kb)
+    elif act=="setinterval":
+        val=int(c.data.split(':')[2]);
+        if val not in (10,30,60,300): await c.answer('Недопустимый интервал',show_alert=True); return
+        await set_setting('monitor_interval',val); await c.message.answer(f'Интервал обновления сохранён: {val} сек.')
+    elif act=="users":
+        page=int(c.data.split(':')[2]) if len(c.data.split(':'))>2 else 0
+        msg,kb=await users_page(page); await c.message.answer(msg,reply_markup=kb)
+    elif act=="user":
+        target=int(c.data.split(':')[2]); await c.message.answer(await profile(target))
+    elif act=="tickets":
+        rows=await p.fetch("SELECT id,user_id,status,created_at,subject FROM support_tickets WHERE status<>'closed' ORDER BY created_at DESC LIMIT 20")
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"#{r['id']} · {r['status']}",callback_data=f"sup:open:{r['id']}")] for r in rows])
+        await c.message.answer("<b>Открытые заявки</b>\n"+'\n'.join(f"#{r['id']} · {r['subject'][:60]} · ID {r['user_id']}" for r in rows) or 'Открытых заявок нет.',reply_markup=kb)
+    elif act=="mods":
+        rows=await p.fetch("SELECT r.user_id,u.username FROM staff_roles r JOIN users u ON u.telegram_id=r.user_id ORDER BY r.created_at")
+        await c.message.answer("<b>Модераторы</b>\n"+'\n'.join(f"{('@'+r['username']) if r['username'] else r['user_id']} · {r['user_id']}" for r in rows) or 'Модераторов нет.')
+        await c.message.answer('Назначить: /modadd TELEGRAM_ID\nСнять: /moddel TELEGRAM_ID')
     await c.answer()
+
+@dp.message(Command("modadd"))
+async def modadd(m:Message):
+    if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
+    a=m.text.split()
+    if len(a)!=2 or not a[1].isdigit(): await m.answer("Формат: /modadd TELEGRAM_ID"); return
+    p=await db(); uid=int(a[1]); exists=await p.fetchval("SELECT 1 FROM users WHERE telegram_id=$1",uid)
+    if not exists: await m.answer("Пользователь должен сначала запустить бота (/start)."); return
+    await p.execute("INSERT INTO staff_roles(user_id,role,assigned_by) VALUES($1,'moderator',$2) ON CONFLICT(user_id) DO UPDATE SET role='moderator',assigned_by=EXCLUDED.assigned_by",uid,m.from_user.id)
+    await audit(m.from_user.id,"moderator_assigned",target=uid); await m.answer("Модератор назначен. Доступ только к поддержке.")
+
+@dp.message(Command("moddel"))
+async def moddel(m:Message):
+    if not is_admin(m.from_user.id): await m.answer("Доступ запрещён."); return
+    a=m.text.split()
+    if len(a)!=2 or not a[1].isdigit(): await m.answer("Формат: /moddel TELEGRAM_ID"); return
+    uid=int(a[1]); p=await db(); await p.execute("DELETE FROM staff_roles WHERE user_id=$1",uid); await audit(m.from_user.id,"moderator_removed",target=uid); await m.answer("Роль модератора снята.")
+
+@dp.callback_query(F.data.startswith("sup:"))
+async def support_staff_cb(c:CallbackQuery):
+    if not await is_moderator(c.from_user.id): await c.answer("Доступ только администрации и модераторам",show_alert=True); return
+    _,action,tid=c.data.split(':'); tid=int(tid); p=await db()
+    t=await p.fetchrow("SELECT * FROM support_tickets WHERE id=$1",tid)
+    if not t: await c.answer("Заявка не найдена",show_alert=True); return
+    if action=='open':
+        msgs=await p.fetch("SELECT sender_id,sender_role,body,created_at FROM support_messages WHERE ticket_id=$1 ORDER BY id DESC LIMIT 12",tid)
+        await c.message.answer(f"<b>Заявка #{tid}</b>\nСтатус: {t['status']}\nПользователь: <code>{t['user_id']}</code>\nТема: {escape(t['subject'])}\n\n"+'\n'.join(f"[{x['sender_role']}] {escape(x['body'][:700])}" for x in reversed(msgs)) or 'Сообщений пока нет.')
+        kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Взять в работу",callback_data=f"sup:take:{tid}"),InlineKeyboardButton(text="Закрыть",callback_data=f"sup:close:{tid}")]])
+        await c.message.answer(f"Чтобы ответить, отправь: /reply {tid} текст ответа",reply_markup=kb)
+    elif action=='take':
+        await p.execute("UPDATE support_tickets SET status='in_progress',assigned_to=$1,updated_at=now() WHERE id=$2",c.from_user.id,tid)
+        await audit(c.from_user.id,"support_taken",target=t['user_id'],details={'ticket_id':tid}); await c.message.answer(f"Заявка #{tid} назначена тебе.")
+    elif action=='close':
+        await p.execute("UPDATE support_tickets SET status='closed',updated_at=now() WHERE id=$1",tid)
+        await audit(c.from_user.id,"support_closed",target=t['user_id'],details={'ticket_id':tid})
+        try: await bot.send_message(t['user_id'],f"Заявка #{tid} закрыта. Если проблема осталась, отправь новую заявку через 🆘 Поддержка.")
+        except Exception: pass
+        await c.message.answer(f"Заявка #{tid} закрыта.")
+    await c.answer()
+
+@dp.message(Command("reply"))
+async def support_reply(m:Message):
+    if not await is_moderator(m.from_user.id): await m.answer("Доступ запрещён."); return
+    a=m.text.split(maxsplit=2)
+    if len(a)<3 or not a[1].isdigit(): await m.answer("Формат: /reply ID_ЗАЯВКИ текст ответа"); return
+    tid=int(a[1]); body=a[2].strip(); p=await db(); t=await p.fetchrow("SELECT * FROM support_tickets WHERE id=$1 AND status<>'closed'",tid)
+    if not t: await m.answer("Открытая заявка не найдена."); return
+    await p.execute("INSERT INTO support_messages(ticket_id,sender_id,sender_role,body) VALUES($1,$2,'staff',$3)",tid,m.from_user.id,body)
+    await p.execute("UPDATE support_tickets SET status='waiting_user',updated_at=now() WHERE id=$1",tid)
+    try: await bot.send_message(t['user_id'],f"💬 Ответ по заявке #{tid}:\\n\\n{escape(body)}")
+    except Exception:
+        await m.answer("Ответ сохранён, но Telegram не доставил его пользователю."); return
+    await audit(m.from_user.id,"support_replied",target=t['user_id'],details={'ticket_id':tid}); await m.answer("Ответ отправлен пользователю.")
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def text_router(m:Message):
     uid=m.from_user.id; t=m.text.strip(); p=await db()
+    if uid in SUPPORT_WAIT:
+        SUPPORT_WAIT.discard(uid)
+        body=t[:3000]
+        if not body: await m.answer("Опиши проблему текстом."); return
+        rid=await p.fetchval("INSERT INTO support_tickets(user_id,username,subject) VALUES($1,$2,$3) RETURNING id",uid,m.from_user.username,body[:120])
+        await p.execute("INSERT INTO support_messages(ticket_id,sender_id,sender_role,body) VALUES($1,$2,'user',$3)",rid,uid,body)
+        await m.answer(f"✅ Заявка #{rid} создана. Администраторы и модераторы получили уведомление.")
+        await ticket_notify_staff(rid,uid,body); return
     if uid in lookup_wait:
         lookup_wait.discard(uid)
         if t.isdigit(): target=int(t)
@@ -209,6 +435,8 @@ async def text_router(m:Message):
             target=await p.fetchval("SELECT telegram_id FROM users WHERE lower(username)=lower($1)",t[1:])
         else: target=None
         await m.answer(await profile(target) if target else "Пользователь не найден (он должен запустить /start)."); return
+    if t=="🆘 Поддержка":
+        SUPPORT_WAIT.add(uid); await m.answer("Опиши проблему одним сообщением. Заявка будет отправлена администраторам и модераторам."); return
     if t=="👤 Профиль": await m.answer(await profile(uid))
     elif t=="📊 Мониторинг":
         ss=await user_servers(uid); out=["<b>Мониторинг</b>"]
@@ -318,21 +546,14 @@ async def agent_metrics(req):
                 for x in members: await notify(x["user_id"],f"⚠️ {name}: {metric.upper()} {val:.1f}% ({sev})","resource")
     return web.json_response({"ok":True})
 
-async def health(req): return web.json_response({"status":"ok","service":"mc-server-control-v5"})
-@web.middleware
-async def timing(req, handler):
-    start = time.perf_counter()
-    try:
-        return await handler(req)
+async def health(req): return web.json_response({"status":"ok","service":"mc-server-control-v6"})
+async def timing(req,handler):
+    start=time.perf_counter()
+    try: return await handler(req)
     finally:
         if req.path.startswith("/telegram/") and pool:
-            try:
-                await pool.execute(
-                    "INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",
-                    (time.perf_counter() - start) * 1000
-                )
-            except Exception:
-                log.exception("performance sample failed")
+            try: await pool.execute("INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",(time.perf_counter()-start)*1000)
+            except Exception: log.exception("performance sample failed")
 
 async def startup(app):
     global pool

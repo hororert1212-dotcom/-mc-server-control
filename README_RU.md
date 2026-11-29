@@ -1,25 +1,37 @@
-# MC Server Control v5 — test package
+# MC Server Control v6
 
-## Included
-- Telegram bot with user profiles, admin profile lookup by Telegram ID or username, manual Pro grants/revokes, audit records.
-- PostgreSQL additive schema (`CREATE TABLE IF NOT EXISTS`).
-- Notification preferences and resource threshold alerts with cooldown.
-- Subscription expiry worker.
-- Admin diagnostics for PostgreSQL, Telegram API and agent heartbeat count.
-- Owner-initiated support request with admin approval/denial and 30-minute permission record.
-- Windows agent reports system CPU/RAM/disk, Java process presence and PID.
+Версия v6 основана на исходниках v5. Не загружайте её поверх production v5: используйте отдельную GitHub-ветку/репозиторий, отдельный Render-сервис и отдельный Telegram-бот.
 
-## Deployment safety
-1. Do not delete or edit the existing v4 Render service or database.
-2. Upload this package to a new GitHub branch `mc-server-control-v5`.
-3. Create a separate Render service for v5.
-4. Configure environment variables listed in `.env.example`.
-5. If v4 and v5 use the same Telegram bot token, they will compete for the webhook. Use a separate test bot token for staging, or switch the webhook only during a planned migration.
-6. Test against a copy/staging database first. Configure backups before production.
+## Переменные окружения
 
-## Honest limitations
-- The agent does NOT report real player count or TPS; these fields remain unavailable (`players=0`, `tps=null`).
-- Remote command execution and interactive console are disabled.
-- Support approval records a time-limited permission and notifies the owner, but this package does not yet stream console/logs to the admin.
-- Payment processing with Telegram Stars is disabled. Pro is issued manually by `/grant`.
-- This is a test build, not a production-ready commercial release. Review and test before production use.
+Обязательные: `BOT_TOKEN`, `DATABASE_URL`, `RENDER_EXTERNAL_URL`, `WEBHOOK_SECRET`, `ADMIN_TELEGRAM_ID`.
+
+Дополнительные для мониторинга: `GITHUB_REPOSITORY` (формат owner/repository), `GITHUB_TOKEN` (необязательно для публичного репозитория; для приватного нужен токен с read-only доступом к metadata/actions), `RENDER_API_KEY`, `RENDER_SERVICE_ID`. Не публикуйте секреты в GitHub и не отправляйте их в чат.
+
+## Новое в v6 (первый сборочный этап)
+
+- Админ-мониторинг пользователей, подписок, серверов, заявок, сообщений, метрик и событий.
+- Размер PostgreSQL базы, крупнейшие таблицы и задержка SQL-запроса.
+- CPU/RAM процесса, заполнение диска контейнера, uptime.
+- Дополнительная информация GitHub и проверка доступности Render API.
+- Настраиваемый интервал обновления панели: 10/30/60/300 секунд.
+- Список пользователей с пагинацией и открытием профиля.
+- Заявки поддержки, уведомления staff, история сообщений, ответы, назначение и закрытие.
+- Роли модераторов отдельно от подписок; модератор имеет доступ только к поддержке.
+
+## Важно о метриках
+
+Размер PostgreSQL — реальный размер базы, но свободное место/квота тарифа хостинга зависит от плана и не всегда доступна через SQL. CPU/RAM процесса не равны метрикам всего Render-инстанса. API Render в этой сборке проверяет доступность сервиса, но ещё не получает графики usage. GitHub REST repo size — размер репозитория в KB, не объём доступного хранилища. Недоступные данные не подменяются вымышленными.
+
+## Безопасный запуск
+
+1. Создать отдельную ветку `mc-server-control-v6` от v5.
+2. Загрузить файлы этой версии в новую ветку.
+3. Создать отдельный тестовый Telegram-бот через BotFather.
+4. Настроить отдельный Render web service.
+5. Не использовать production токен v5 и не менять webhook v5.
+6. Для отдельной тестовой базы используйте отдельный PostgreSQL. Не подключайте v6 к production БД v5 без отдельного проверенного плана миграции и резервной копии.
+
+## Ограничения первого этапа
+
+Часть ранее обсуждавшихся функций (полный аудит и тестирование нагрузки, детальные GitHub Actions runs, Render CPU/RAM через metrics API, настраиваемые пороги/кулдауны уведомлений, тарифная таблица по фактическим возможностям, совместимость Windows Agent и end-to-end проверка) требует отдельной реализации и проверки перед production. Этот архив — исходная сборка v6 для тестового этапа, не заявление о завершённой production-готовности.

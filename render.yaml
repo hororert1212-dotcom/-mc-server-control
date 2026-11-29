@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: mc-server-control-v5-test
+    name: mc-server-control-v6
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
@@ -15,4 +15,12 @@ services:
       - key: WEBHOOK_SECRET
         sync: false
       - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: GITHUB_REPOSITORY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
         sync: false
