@@ -1,4 +1,4 @@
-import asyncio, hashlib, json, logging, os, secrets, time
+⁸import asyncio, hashlib, json, logging, os, secrets, time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import asyncpg
@@ -319,13 +319,20 @@ async def agent_metrics(req):
     return web.json_response({"ok":True})
 
 async def health(req): return web.json_response({"status":"ok","service":"mc-server-control-v5"})
-async def timing(req,handler):
-    start=time.perf_counter()
-    try: return await handler(req)
+@web.middleware
+async def timing(req, handler):
+    start = time.perf_counter()
+    try:
+        return await handler(req)
     finally:
         if req.path.startswith("/telegram/") and pool:
-            try: await pool.execute("INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",(time.perf_counter()-start)*1000)
-            except Exception: log.exception("performance sample failed")
+            try:
+                await pool.execute(
+                    "INSERT INTO performance_samples(update_type,duration_ms) VALUES('telegram_http',$1)",
+                    (time.perf_counter() - start) * 1000
+                )
+            except Exception:
+                log.exception("performance sample failed")
 
 async def startup(app):
     global pool
